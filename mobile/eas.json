@@ -1,0 +1,68 @@
+{
+  "cli": {
+    "version": ">= 7.0.0",
+    "appVersionSource": "local"
+  },
+  "build": {
+    "development": {
+      "developmentClient": true,
+      "distribution": "internal",
+      "ios": {
+        "simulator": true
+      },
+      "android": {
+        "gradleCommand": ":app:assembleDebug",
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_API_BASE_URL": "http://localhost:8000"
+      }
+    },
+    "preview": {
+      "distribution": "internal",
+      "ios": {
+        "simulator": false
+      },
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_API_BASE_URL": "https://staging.proagromark.com"
+      }
+    },
+    "production": {
+      "autoIncrement": true,
+      "ios": {
+        "image":          "latest",
+        "credentialsSource": "remote"
+      },
+      "android": {
+        "buildType":      "app-bundle",
+        "credentialsSource": "remote"
+      },
+      "env": {
+        "EXPO_PUBLIC_API_BASE_URL": "https://proagromark.com"
+      }
+    }
+  },
+  "submit": {
+    "production": {
+      "ios": {
+        "appleId":             "devops@proagromark.com",
+        "ascAppId":            "YOUR_APP_STORE_CONNECT_APP_ID",
+        "appleTeamId":         "YOUR_APPLE_TEAM_ID",
+        "metadataPath":        "./store-metadata/ios",
+        "language":            "en-US",
+        "sku":                 "com.proagromark.app",
+        "companyName":         "Proagromark Ltd",
+        "releaseStatus":       "DEFAULT"
+      },
+      "android": {
+        "serviceAccountKeyPath": "./google-services-account.json",
+        "track":               "production",
+        "releaseStatus":       "completed",
+        "rollout":             1
+      }
+    }
+  }
+}

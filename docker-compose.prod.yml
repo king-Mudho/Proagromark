@@ -1,0 +1,325 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PROAGROMARK — PRODUCTION DOCKER COMPOSE
+# Usage: docker compose -f docker-compose.prod.yml up -d
+# ─────────────────────────────────────────────────────────────────────────────
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "50m"
+    max-file: "5"
+
+x-api-env: &api-env
+  DJANGO_SETTINGS_MODULE: config.settings.production
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
+  DB_HOST: db
+  DB_PORT: "5432"
+  DB_NAME: ${DB_NAME}
+  DB_USER: ${DB_USER}
+  DB_PASSWORD: ${DB_PASSWORD}
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/1
+  CELERY_RESULT_BACKEND: redis://redis:6379/2
+  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+  AWS_STORAGE_BUCKET_NAME: ${AWS_STORAGE_BUCKET_NAME}
+  AWS_S3_REGION_NAME: ${AWS_S3_REGION_NAME}
+  PAYNOW_INTEGRATION_ID: ${PAYNOW_INTEGRATION_ID}
+  PAYNOW_INTEGRATION_KEY: ${PAYNOW_INTEGRATION_KEY}
+  PAYNOW_RETURN_URL: ${PAYNOW_RETURN_URL}
+  PAYNOW_RESULT_URL: ${PAYNOW_RESULT_URL}
+  TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID}
+  TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN}
+  TWILIO_FROM_NUMBER: ${TWILIO_FROM_NUMBER}
+  TWILIO_WHATSAPP_FROM: ${TWILIO_WHATSAPP_FROM}
+  FIREBASE_CREDENTIALS_PATH: /app/firebase-credentials.json
+  PLATFORM_COMMISSION_PERCENT: ${PLATFORM_COMMISSION_PERCENT:-10.0}
+  ALLOWED_HOSTS: ${ALLOWED_HOSTS}
+  CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  ADVISORY_AI_ENABLED: ${ADVISORY_AI_ENABLED:-false}
+
+services:
+
+  # ─── PostgreSQL ─────────────────────────────────────────────────────────────
+  db:
+    image: postgres:15-alpine
+    container_name: proagromark_db_prod
+    restart: always
+    environment:
+      POSTGRES_DB:       ${DB_NAME}
+      POSTGRES_USER:     ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/scripts/init_db.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks: [proagromark]
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits: { memory: 1g }
+
+  # ─── Redis ──────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: proagromark_redis_prod
+    restart: always
+    command: >
+      redis-server
+        --appendonly yes
+        --maxmemory 512mb
+        --maxmemory-policy allkeys-lru
+        --requirepass ${REDIS_PASSWORD}
+        --save 900 1
+        --save 300 10
+    volumes:
+      - redis_data:/data
+    networks: [proagromark]
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ─── Django API ─────────────────────────────────────────────────────────────
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: production
+      args:
+        BUILD_ENV: production
+    image: proagromark/api:${IMAGE_TAG:-latest}
+    container_name: proagromark_api_prod
+    restart: always
+    environment:
+      <<: *api-env
+    volumes:
+      - static_files:/app/staticfiles
+      - media_files:/app/media
+      - ./backend/logs:/app/logs
+      - ./firebase-credentials.json:/app/firebase-credentials.json:ro
+    networks: [proagromark]
+    logging: *default-logging
+    depends_on:
+      db:    { condition: service_healthy }
+      redis: { condition: service_healthy }
+    command: >
+      sh -c "
+        python manage.py migrate --noinput &&
+        python manage.py collectstatic --noinput &&
+        gunicorn config.wsgi:application
+          --bind 0.0.0.0:8000
+          --workers ${GUNICORN_WORKERS:-4}
+          --worker-class sync
+          --worker-connections 1000
+          --timeout 120
+          --keepalive 5
+          --max-requests 1000
+          --max-requests-jitter 100
+          --access-logfile /app/logs/access.log
+          --error-logfile /app/logs/error.log
+          --log-level warning
+      "
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/schema/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits:   { memory: 2g, cpus: "1.5" }
+        reservations: { memory: 512m }
+
+  # ─── Celery Worker ──────────────────────────────────────────────────────────
+  celery_worker:
+    image: proagromark/api:${IMAGE_TAG:-latest}
+    container_name: proagromark_celery_worker_prod
+    restart: always
+    environment: { <<: *api-env }
+    volumes:
+      - ./backend/logs:/app/logs
+      - ./firebase-credentials.json:/app/firebase-credentials.json:ro
+    networks: [proagromark]
+    logging: *default-logging
+    depends_on:
+      db:    { condition: service_healthy }
+      redis: { condition: service_healthy }
+    command: >
+      celery -A config worker
+        --loglevel=warning
+        --concurrency=${CELERY_CONCURRENCY:-4}
+        --queues=default,payments,notifications,logistics,orders
+        --hostname=worker@%h
+        --max-tasks-per-child=1000
+        --without-mingle
+    healthcheck:
+      test: ["CMD", "celery", "-A", "config", "inspect", "ping", "-d", "worker@%h"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits: { memory: 1g }
+
+  # ─── Celery Beat ────────────────────────────────────────────────────────────
+  celery_beat:
+    image: proagromark/api:${IMAGE_TAG:-latest}
+    container_name: proagromark_celery_beat_prod
+    restart: always
+    environment: { <<: *api-env }
+    volumes:
+      - ./backend/logs:/app/logs
+      - celery_beat_data:/app/celerybeat
+    networks: [proagromark]
+    logging: *default-logging
+    depends_on:
+      db:    { condition: service_healthy }
+      redis: { condition: service_healthy }
+    command: >
+      celery -A config beat
+        --loglevel=warning
+        --scheduler django_celery_beat.schedulers:DatabaseScheduler
+        --pidfile /app/celerybeat/celerybeat.pid
+    deploy:
+      resources:
+        limits: { memory: 256m }
+
+  # ─── Next.js Web ────────────────────────────────────────────────────────────
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      target: production
+    image: proagromark/web:${IMAGE_TAG:-latest}
+    container_name: proagromark_web_prod
+    restart: always
+    environment:
+      NODE_ENV:                    production
+      NEXT_PUBLIC_API_BASE_URL:    ${NEXT_PUBLIC_API_BASE_URL}
+      NEXT_PUBLIC_APP_URL:         ${NEXT_PUBLIC_APP_URL}
+      NEXTAUTH_SECRET:             ${NEXTAUTH_SECRET:-}
+      NEXTAUTH_URL:                ${NEXT_PUBLIC_APP_URL}
+    networks: [proagromark]
+    logging: *default-logging
+    depends_on: [api]
+    command: node server.js
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits: { memory: 512m }
+
+  # ─── Nginx ──────────────────────────────────────────────────────────────────
+  nginx:
+    image: nginx:1.25-alpine
+    container_name: proagromark_nginx_prod
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/nginx/nginx.prod.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./deploy/ssl:/etc/nginx/ssl:ro
+      - static_files:/var/www/static:ro
+      - media_files:/var/www/media:ro
+      - nginx_logs:/var/log/nginx
+      - ./deploy/nginx/dhparam.pem:/etc/nginx/dhparam.pem:ro
+    networks: [proagromark]
+    logging: *default-logging
+    depends_on: [api, web]
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # ─── Flower (Celery monitoring) ──────────────────────────────────────────────
+  flower:
+    image: proagromark/api:${IMAGE_TAG:-latest}
+    container_name: proagromark_flower_prod
+    restart: always
+    environment: { <<: *api-env }
+    networks: [proagromark]
+    logging: *default-logging
+    depends_on: [redis]
+    command: >
+      celery -A config flower
+        --port=5555
+        --basic_auth=${FLOWER_USER:-admin}:${FLOWER_PASSWORD}
+        --url_prefix=flower
+        --persistent=True
+        --db=/tmp/flower.db
+    expose: ["5555"]
+    deploy:
+      resources:
+        limits: { memory: 256m }
+
+  # ─── Prometheus ─────────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.48.0
+    container_name: proagromark_prometheus
+    restart: always
+    volumes:
+      - ./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+      - "--web.enable-lifecycle"
+    networks: [proagromark]
+    logging: *default-logging
+    expose: ["9090"]
+
+  # ─── Grafana ────────────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.2.0
+    container_name: proagromark_grafana
+    restart: always
+    environment:
+      GF_SECURITY_ADMIN_USER:     ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD}
+      GF_SERVER_ROOT_URL:         ${NEXT_PUBLIC_APP_URL}/grafana/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_USERS_ALLOW_SIGN_UP:     "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./deploy/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+    networks: [proagromark]
+    logging: *default-logging
+    expose: ["3001"]
+
+volumes:
+  postgres_data:
+  redis_data:
+  static_files:
+  media_files:
+  celery_beat_data:
+  nginx_logs:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  proagromark:
+    name: proagromark_prod
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16

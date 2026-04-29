@@ -1,0 +1,334 @@
+name: Proagromark CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+    tags:     ["v*.*.*"]
+  pull_request:
+    branches: [main, develop]
+
+env:
+  PYTHON_VERSION: "3.11"
+  NODE_VERSION:   "20"
+  REGISTRY:       docker.io
+  API_IMAGE:      proagromark/api
+  WEB_IMAGE:      proagromark/web
+
+# ─── Shared test services ──────────────────────────────────────────────────────
+
+jobs:
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 1. Backend Tests
+  # ───────────────────────────────────────────────────────────────────────────
+  backend-test:
+    name: 🐍 Backend Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB:       proagromark_test
+          POSTGRES_USER:     postgres
+          POSTGRES_PASSWORD: test_secret
+        ports:   ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:   ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DJANGO_SETTINGS_MODULE: config.settings.development
+      DJANGO_SECRET_KEY:      ci-test-secret-key-not-for-production
+      DB_NAME:      proagromark_test
+      DB_USER:      postgres
+      DB_PASSWORD:  test_secret
+      DB_HOST:      localhost
+      DB_PORT:      "5432"
+      REDIS_URL:    redis://localhost:6379/0
+      CELERY_BROKER_URL:     redis://localhost:6379/1
+      CELERY_RESULT_BACKEND: redis://localhost:6379/2
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        working-directory: ./backend
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Django system check
+        working-directory: ./backend
+        run: python manage.py check --deploy 2>&1 | grep -v "?: WARNINGS" || true
+
+      - name: Run migrations
+        working-directory: ./backend
+        run: python manage.py migrate --noinput
+
+      - name: Run tests with coverage
+        working-directory: ./backend
+        run: |
+          pytest \
+            --cov=apps \
+            --cov-report=xml \
+            --cov-report=term-missing \
+            --cov-fail-under=75 \
+            -v \
+            --tb=short \
+            -n auto
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files:   ./backend/coverage.xml
+          flags:   backend
+          token:   ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 2. Frontend Tests
+  # ───────────────────────────────────────────────────────────────────────────
+  frontend-test:
+    name: 🌐 Frontend Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        working-directory: ./web
+        run: npm ci
+
+      - name: TypeScript check
+        working-directory: ./web
+        run: npm run type-check
+
+      - name: ESLint
+        working-directory: ./web
+        run: npm run lint
+
+      - name: Unit tests
+        working-directory: ./web
+        run: npm test -- --coverage --passWithNoTests
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 3. Security Scan
+  # ───────────────────────────────────────────────────────────────────────────
+  security-scan:
+    name: 🔒 Security Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name == 'push'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner (filesystem)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: fs
+          scan-ref: .
+          format:   sarif
+          output:   trivy-results.sarif
+          severity: CRITICAL,HIGH
+
+      - name: Upload Trivy results
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-results.sarif
+
+      - name: Python dependency check (Safety)
+        working-directory: ./backend
+        run: |
+          pip install safety
+          safety check -r requirements.txt --full-report || true
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 4. Build & Push Docker Images
+  # ───────────────────────────────────────────────────────────────────────────
+  build-push:
+    name: 🐳 Build & Push Images
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [backend-test, frontend-test]
+    if: |
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+
+    outputs:
+      image-tag: ${{ steps.meta.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+
+      - name: Docker metadata (API)
+        id: meta-api
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.API_IMAGE }}
+          tags:   |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+
+      - name: Docker metadata (Web)
+        id: meta-web
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.WEB_IMAGE }}
+          tags:   |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-
+
+      - name: Build & push API image
+        uses: docker/build-push-action@v5
+        with:
+          context:     ./backend
+          target:      production
+          push:        true
+          tags:        ${{ steps.meta-api.outputs.tags }}
+          labels:      ${{ steps.meta-api.outputs.labels }}
+          cache-from:  type=gha
+          cache-to:    type=gha,mode=max
+
+      - name: Build & push Web image
+        uses: docker/build-push-action@v5
+        with:
+          context:     ./web
+          target:      production
+          push:        true
+          tags:        ${{ steps.meta-web.outputs.tags }}
+          labels:      ${{ steps.meta-web.outputs.labels }}
+          cache-from:  type=gha
+          cache-to:    type=gha,mode=max
+
+      - name: Set image tag output
+        id: meta
+        run: echo "version=${{ steps.meta-api.outputs.version }}" >> $GITHUB_OUTPUT
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 5. Deploy to Production
+  # ───────────────────────────────────────────────────────────────────────────
+  deploy-production:
+    name: 🚀 Deploy Production
+    runs-on: ubuntu-latest
+    needs: [build-push, security-scan]
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment:
+      name: production
+      url:  https://proagromark.com
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host:        ${{ secrets.PROD_HOST }}
+          username:    ${{ secrets.PROD_USER }}
+          key:         ${{ secrets.PROD_SSH_KEY }}
+          port:        ${{ secrets.PROD_SSH_PORT || 22 }}
+          timeout:     300s
+          script: |
+            set -e
+            cd /opt/proagromark
+            git pull origin main
+            export IMAGE_TAG="${{ needs.build-push.outputs.image-tag }}"
+            ./deploy/scripts/deploy.sh "$IMAGE_TAG"
+
+      - name: Notify Slack — success
+        if: success()
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": "✅ Proagromark *${{ needs.build-push.outputs.image-tag }}* deployed to production by ${{ github.actor }}",
+              "attachments": [{
+                "color": "#16a34a",
+                "fields": [
+                  {"title": "Version", "value": "${{ needs.build-push.outputs.image-tag }}", "short": true},
+                  {"title": "Environment", "value": "Production", "short": true}
+                ]
+              }]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+      - name: Notify Slack — failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": "🔴 Proagromark deployment FAILED — ${{ needs.build-push.outputs.image-tag }}",
+              "attachments": [{"color": "#ef4444", "text": "Check GitHub Actions for details."}]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 6. Deploy to Staging (develop branch)
+  # ───────────────────────────────────────────────────────────────────────────
+  deploy-staging:
+    name: 🧪 Deploy Staging
+    runs-on: ubuntu-latest
+    needs: [backend-test, frontend-test]
+    if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
+    environment:
+      name: staging
+      url:  https://staging.proagromark.com
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy to staging via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host:     ${{ secrets.STAGING_HOST }}
+          username: ${{ secrets.STAGING_USER }}
+          key:      ${{ secrets.STAGING_SSH_KEY }}
+          timeout:  180s
+          script: |
+            cd /opt/proagromark-staging
+            git pull origin develop
+            ./deploy/scripts/deploy.sh develop

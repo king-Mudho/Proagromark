@@ -1,0 +1,78 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.env
+.venv
+env/
+venv/
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+*.log
+
+# Django
+*.sqlite3
+local_settings.py
+media/
+staticfiles/
+.env
+.env.prod
+
+# Node
+node_modules/
+.next/
+out/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Expo / React Native
+.expo/
+dist/
+web-build/
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.orig.*
+ios/
+android/
+
+# Docker
+*.env
+!.env.example
+!.env.prod.example
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Secrets
+firebase-credentials.json
+google-services.json
+GoogleService-Info.plist
+*.pem
+*.crt
+deploy/ssl/
+
+# Backups
+backups/
+*.sql.gz
+
+# Test
+htmlcov/
+.pytest_cache/
